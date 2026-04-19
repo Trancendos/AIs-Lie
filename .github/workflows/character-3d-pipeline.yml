@@ -1,0 +1,114 @@
+name: 🎭 Character 3D Pipeline — Trancendos TuringsHub
+
+on:
+  push:
+    paths:
+      - 'characters/source/*.png'
+      - 'characters/source/*.jpg'
+      - 'characters/source/*.jpeg'
+  workflow_dispatch:
+    inputs:
+      character_file:
+        description: 'Filename in characters/source/ (e.g. madam_krystal.png)'
+        required: true
+        type: string
+
+# ── Zero-Cost Tool Chain ──────────────────────────────────────────────────────
+# Stage 1: rembg          (MIT, local, no API key, free forever)
+# Stage 2: Hunyuan3D-2.1  (Apache 2.0, HuggingFace Spaces free tier)
+#          Fallback: TripoSR (MIT, HuggingFace Spaces free tier)
+# Stage 3: UniRig         (open source, HuggingFace Spaces free tier)
+#          Fallback: instructions for Mixamo (free, Adobe ID)
+# Stage 4: Cloudflare R2  (10 GB free, zero egress cost)
+# ─────────────────────────────────────────────────────────────────────────────
+
+jobs:
+  generate-3d-character:
+    name: Generate 3D Character Assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install pipeline dependencies
+        run: |
+          pip install --upgrade pip
+          pip install \
+            rembg==2.0.57 \
+            Pillow==10.4.0 \
+            gradio-client==1.3.0 \
+            boto3==1.34.0 \
+            requests==2.32.0 \
+            huggingface-hub==0.24.0
+
+      - name: Detect changed character files
+        id: changed-files
+        if: github.event_name == 'push'
+        uses: tj-actions/changed-files@v44
+        with:
+          files: |
+            characters/source/*.png
+            characters/source/*.jpg
+            characters/source/*.jpeg
+
+      - name: Resolve target file(s)
+        id: targets
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "files=characters/source/${{ inputs.character_file }}" >> $GITHUB_OUTPUT
+          else
+            echo "files=${{ steps.changed-files.outputs.all_changed_files }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run Character 3D Pipeline
+        env:
+          HF_TOKEN:          ${{ secrets.HF_TOKEN }}
+          CF_ACCOUNT_ID:     ${{ secrets.CF_ACCOUNT_ID }}
+          CF_R2_ACCESS_KEY:  ${{ secrets.CF_R2_ACCESS_KEY }}
+          CF_R2_SECRET_KEY:  ${{ secrets.CF_R2_SECRET_KEY }}
+          CF_R2_BUCKET:      ${{ secrets.CF_R2_BUCKET }}
+        run: |
+          for file in ${{ steps.targets.outputs.files }}; do
+            if [ -f "$file" ]; then
+              echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+              echo "Processing character: $file"
+              echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+              python scripts/character_pipeline.py --input "$file"
+            else
+              echo "Warning: File not found: $file"
+            fi
+          done
+
+      - name: Commit generated 3D assets
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: |
+            🤖 [TuringsHub] Auto-generated 3D assets
+
+            Pipeline: rembg → Hunyuan3D-2.1 → UniRig → R2
+            Triggered by: ${{ github.actor }}
+            Run: ${{ github.run_id }}
+          file_pattern: 'characters/output/**'
+          commit_user_name: Trancendos Pipeline Bot
+          commit_user_email: pipeline@trancendos.com
+
+      - name: Upload manifest as build artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pipeline-manifests-${{ github.run_id }}
+          path: characters/output/**/manifest.json
+          retention-days: 90
